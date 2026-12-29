@@ -20,7 +20,7 @@ RUN apt-get update && \
 # Install Python dependencies (layer caching)
 COPY ./cvcore/requirements.txt ./cvcore/requirements.txt
 COPY ./contracts ./contracts
-RUN pip install --no-cache-dir -r cvcore/requirements.txt
+RUN cd /app/cvcore && pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
 COPY ./cvcore ./cvcore
