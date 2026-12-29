@@ -30,8 +30,7 @@ if (-not $env:SECRET_KEY) {
     $env:SECRET_KEY = 'dev-insecure-change-me'
 }
 
-& $python -c "import os; from cryptography.fernet import Fernet; Fernet(os.environ.get('CREDENTIAL_KEY', ''))" 2>$null
-if ($LASTEXITCODE -ne 0) {
+if ($env:CREDENTIAL_KEY -notmatch '^[A-Za-z0-9_-]{43}=$') {
     $env:CREDENTIAL_KEY = & $python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
     Write-Host 'Generated a local CREDENTIAL_KEY for this session.' -ForegroundColor Yellow
 }
