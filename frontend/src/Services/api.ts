@@ -214,9 +214,15 @@ export function clearStreamTokens(): void {
   streamTokenCache.clear();
 }
 
-export function getCachedStreamToken(cameraId: string): string | null {
+export function getCachedStreamTokenEntry(
+  cameraId: string,
+): { token: string; expiresAt: number } | null {
   const cached = streamTokenCache.get(cameraId);
-  return cached && cached.expiresAt > Date.now() ? cached.token : null;
+  return cached && cached.expiresAt > Date.now() ? cached : null;
+}
+
+export function getCachedStreamToken(cameraId: string): string | null {
+  return getCachedStreamTokenEntry(cameraId)?.token ?? null;
 }
 
 /** Fetch a short-lived, camera-scoped credential for an MJPEG <img> URL. */

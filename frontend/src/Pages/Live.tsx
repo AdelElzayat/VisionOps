@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
   Activity,
@@ -26,7 +26,7 @@ import {
   fetchAlerts,
   fetchStreamToken,
   getApiBaseUrl,
-  getCachedStreamToken,
+  getCachedStreamTokenEntry,
   startCamera,
   stopCamera,
   type AlertRecord,
@@ -131,10 +131,13 @@ function formatTime(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleTimeString();
 }
 
-function buildMjpegUrl(cameraId: string, streamToken?: string): string {
-  const token = streamToken ?? getCachedStreamToken(cameraId);
+type StreamTokenState =
+  | { status: 'loading' }
+  | { status: 'error' }
+  | { status: 'ready'; token: string; expiresAt: number };
 
-  return `${getApiBaseUrl()}/stream/${encodeURIComponent(cameraId)}${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+function buildMjpegUrl(cameraId: string, streamToken: string): string {
+  return `${getApiBaseUrl()}/stream/${encodeURIComponent(cameraId)}?token=${encodeURIComponent(streamToken)}`;
 }
 
 function Live() {
@@ -145,8 +148,10 @@ function Live() {
   const [selectedCameraId, setSelectedCameraId] = useState('');
   const [secondaryCameraId, setSecondaryCameraId] = useState('');
   const [connected, setConnected] = useState(false);
-  const [failedStreams, setFailedStreams] = useState<Record<string, boolean>>({});
-  const [streamTokens, setStreamTokens] = useState<Record<string, string>>({});
+  const [failedStreams, setFailedStreams] = useState<Record<string, string>>({});
+  const [streamTokens, setStreamTokens] = useState<
+    Record<string, StreamTokenState>
+  >({});
   const [liveByCamera, setLiveByCamera] = useState<
     Record<string, LiveSnapshot>
   >({});
@@ -235,54 +240,92 @@ function Live() {
   );
   const feedKey = feedIds.join('|');
 
+  const loadStreamToken = useCallback(
+    async (cameraId: string, force = false) => {
+      try {
+        const token = await fetchStreamToken(cameraId, force);
+        const entry = getCachedStreamTokenEntry(cameraId);
+        const expiresAt = entry?.expiresAt ?? Date.now() + 30_000;
+
+        setStreamTokens((previous) => {
+          const current = previous[cameraId];
+          if (
+            current?.status === 'ready' &&
+            current.token === token &&
+            current.expiresAt === expiresAt
+          ) {
+            return previous;
+          }
+          return {
+            ...previous,
+            [cameraId]: { status: 'ready', token, expiresAt },
+          };
+        });
+      } catch {
+        const cached = getCachedStreamTokenEntry(cameraId);
+
+        setStreamTokens((previous) => {
+          if (cached) {
+            const current = previous[cameraId];
+            if (
+              current?.status === 'ready' &&
+              current.token === cached.token &&
+              current.expiresAt === cached.expiresAt
+            ) {
+              return previous;
+            }
+            return {
+              ...previous,
+              [cameraId]: {
+                status: 'ready',
+                token: cached.token,
+                expiresAt: cached.expiresAt,
+              },
+            };
+          }
+          return { ...previous, [cameraId]: { status: 'error' } };
+        });
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!feedKey) {
       return;
     }
 
-    let cancelled = false;
     const cameraIds = feedKey.split('|');
-
     const refresh = () => {
-      Promise.all(
-        cameraIds.map(async (cameraId) => {
-          try {
-            return [cameraId, await fetchStreamToken(cameraId, true)] as const;
-          } catch {
-            return null;
-          }
-        }),
-      ).then((results) => {
-        if (cancelled) {
-          return;
-        }
-        setStreamTokens((previous) => {
-          const next = { ...previous };
-          for (const result of results) {
-            if (result) {
-              next[result[0]] = result[1];
-            }
-          }
-          return next;
-        });
-      });
+      for (const cameraId of cameraIds) {
+        void loadStreamToken(cameraId);
+      }
     };
 
+    // fetchStreamToken reuses the cached token while it is comfortably valid
+    // and renews it shortly before expiry. Polling also retries transient
+    // token failures without interrupting a healthy stream.
     refresh();
-    const interval = window.setInterval(refresh, 4 * 60 * 1000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
-  }, [feedKey]);
+    const interval = window.setInterval(refresh, 30 * 1000);
+    return () => window.clearInterval(interval);
+  }, [feedKey, loadStreamToken]);
 
-  const feeds = feedIds.map((cameraId) => ({
-    cameraId,
-    name:
-      cameras.find((camera) => camera.camera_id === cameraId)?.name ??
+  const feeds = feedIds.map((cameraId) => {
+    const tokenState = streamTokens[cameraId];
+    const activeToken =
+      tokenState?.status === 'ready' && tokenState.expiresAt > Date.now()
+        ? tokenState.token
+        : null;
+
+    return {
       cameraId,
-    url: buildMjpegUrl(cameraId, streamTokens[cameraId]),
-  }));
+      name:
+        cameras.find((camera) => camera.camera_id === cameraId)?.name ??
+        cameraId,
+      url: activeToken ? buildMjpegUrl(cameraId, activeToken) : null,
+      tokenStatus: tokenState?.status ?? 'loading',
+    };
+  });
 
   useEffect(() => {
     setFailedStreams({});
@@ -475,33 +518,40 @@ function Live() {
           </div>
         </Card>
       ) : (
-        <div className="live-feed-grid">
+        <div
+          className={`live-feed-grid${feeds.length === 1 ? ' is-single' : ''}`}
+        >
           {feeds.map((feed) => (
             <LiveFeed
               key={feed.cameraId}
               cameraId={feed.cameraId}
               name={feed.name}
               url={feed.url}
-              failed={Boolean(failedStreams[feed.cameraId])}
-              onFailure={() =>
+              tokenStatus={feed.tokenStatus}
+              failed={
+                feed.url !== null &&
+                failedStreams[feed.cameraId] === feed.url
+              }
+              onFailure={(url) =>
                 setFailedStreams((previous) => ({
                   ...previous,
-                  [feed.cameraId]: true,
+                  [feed.cameraId]: url,
                 }))
               }
               onRetry={() => {
-                fetchStreamToken(feed.cameraId, true)
-                  .then((token) =>
-                    setStreamTokens((previous) => ({
-                      ...previous,
-                      [feed.cameraId]: token,
-                    })),
-                  )
-                  .catch(() => undefined);
-                setFailedStreams((previous) => ({
+                setFailedStreams((previous) => {
+                  if (!(feed.cameraId in previous)) {
+                    return previous;
+                  }
+                  const next = { ...previous };
+                  delete next[feed.cameraId];
+                  return next;
+                });
+                setStreamTokens((previous) => ({
                   ...previous,
-                  [feed.cameraId]: false,
+                  [feed.cameraId]: { status: 'loading' },
                 }));
+                void loadStreamToken(feed.cameraId, true);
               }}
             />
           ))}
@@ -638,9 +688,10 @@ function Live() {
 type LiveFeedProps = {
   cameraId: string;
   name: string;
-  url: string;
+  url: string | null;
+  tokenStatus: StreamTokenState['status'];
   failed: boolean;
-  onFailure: () => void;
+  onFailure: (url: string) => void;
   onRetry: () => void;
 };
 
@@ -648,10 +699,16 @@ function LiveFeed({
   cameraId,
   name,
   url,
+  tokenStatus,
   failed,
   onFailure,
   onRetry,
 }: LiveFeedProps) {
+  const showRetry = failed || tokenStatus === 'error';
+  const retryText = failed
+    ? 'Start the worker to publish the MJPEG stream.'
+    : 'Could not authorize the live stream. Check your connection and try again.';
+
   return (
     <Card
       title={name}
@@ -660,11 +717,19 @@ function LiveFeed({
       flush
     >
       <div className="video-frame">
-        {failed ? (
+        {url && !failed ? (
+          <img
+            key={url}
+            className="video-stream"
+            src={url}
+            alt={`Live video stream for ${name}`}
+            onError={() => onFailure(url)}
+          />
+        ) : showRetry ? (
           <EmptyState
             icon={<Video size={24} />}
             title="Live Video Stream"
-            text="Start the worker to publish the MJPEG stream."
+            text={retryText}
             action={
               <button
                 type="button"
@@ -676,12 +741,10 @@ function LiveFeed({
             }
           />
         ) : (
-          <img
-            key={url}
-            className="video-stream"
-            src={url}
-            alt={`Live video stream for ${name}`}
-            onError={onFailure}
+          <EmptyState
+            icon={<Video size={24} />}
+            title="Connecting live stream"
+            text="Preparing a secure connection to the worker."
           />
         )}
       </div>
